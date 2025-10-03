@@ -1,4 +1,5 @@
 import os, random, pygame, sys, math
+from collections import deque
 
 def draw_score(screen, score):
     """Draw the score outside the maze area"""
@@ -29,6 +30,75 @@ def draw_game_info(screen, score, pellets_remaining):
         inst_text = small_font.render(instruction, True, (200, 200, 200))
         screen.blit(inst_text, (10, HEIGHT*TILE_SIZE*SCALE - 100 + i * 20))
 
+def draw_ui_panel(surface, pacman, pellets_remaining, ghosts, cherry, clock):
+    panel_x = WIDTH*TILE_SIZE*SCALE
+    panel_h = HEIGHT*TILE_SIZE*SCALE
+    # Background panel
+    bg = pygame.Surface((PANEL_WIDTH, panel_h), pygame.SRCALPHA)
+    bg.fill((20, 20, 30, 220))
+    surface.blit(bg, (panel_x, 0))
+    pygame.draw.line(surface, (60, 60, 80), (panel_x, 0), (panel_x, panel_h), 2)
+
+    small = pygame.font.Font(None, 24)
+    medium = pygame.font.Font(None, 28)
+    large = font
+
+    cursor_x = panel_x + 12
+    y = 12
+
+    title = large.render("PacVision", True, (255, 255, 255))
+    surface.blit(title, (cursor_x, y)); y += 36
+
+    score_txt = medium.render(f"Score: {pacman.score}", True, (255, 255, 255))
+    surface.blit(score_txt, (cursor_x, y)); y += 28
+
+    pellets_txt = medium.render(f"Pellets: {pellets_remaining}", True, (255, 255, 0))
+    surface.blit(pellets_txt, (cursor_x, y)); y += 26
+
+    lives_txt = medium.render("Lives:", True, (200, 200, 200))
+    surface.blit(lives_txt, (cursor_x, y)); y += 4
+    for i in range(getattr(pacman, 'lives', 3)):
+        surface.blit(LIFE_ICON, (cursor_x + i*(LIFE_ICON_SIZE+6), y))
+    y += LIFE_ICON_SIZE + 10
+
+    cherry_status = "On board" if (cherry and cherry.active) else "—"
+    cherry_txt = medium.render(f"Cherry: {cherry_status}", True, (255, 140, 140))
+    surface.blit(cherry_txt, (cursor_x, y)); y += 24
+
+    # Frightened timer (max among ghosts)
+    max_timer = 0
+    max_duration = 1
+    for g in ghosts:
+        if g.state == 'weakened' and g.weakened_timer > 0:
+            if g.weakened_timer > max_timer:
+                max_timer = g.weakened_timer
+                max_duration = max(1, g.weakened_duration)
+    if max_timer > 0:
+        secs_left = max_timer / 60
+        t_txt = medium.render(f"Frightened: {secs_left:.1f}s", True, (150, 200, 255))
+        surface.blit(t_txt, (cursor_x, y)); y += 18
+        bar_w = PANEL_WIDTH - 24
+        bar_h = 10
+        ratio = max(0.0, min(1.0, max_timer / max_duration))
+        pygame.draw.rect(surface, (60, 60, 80), (cursor_x, y, bar_w, bar_h))
+        pygame.draw.rect(surface, (80, 180, 255), (cursor_x, y, int(bar_w*ratio), bar_h))
+        y += 16
+    else:
+        none_txt = small.render("Frightened: —", True, (120, 120, 120))
+        surface.blit(none_txt, (cursor_x, y)); y += 18
+
+    fps = clock.get_fps()
+    fps_txt = medium.render(f"FPS: {fps:.0f}", True, (200, 200, 200))
+    surface.blit(fps_txt, (cursor_x, y)); y += 26
+
+    # Controls at bottom
+    controls = ["Controls:", "Arrows: Move", "Space: Frighten test"]
+    base_y = panel_h - 18*len(controls) - 12
+    for i, line in enumerate(controls):
+        color = (220, 220, 220) if i == 0 else (180, 180, 180)
+        txt = small.render(line, True, color)
+        surface.blit(txt, (cursor_x, base_y + i*18))
+
 
 WALL_TILE_SIZE = 8 
 GHOST_TILE = 15 
@@ -38,12 +108,26 @@ TILE_SIZE = 8
 SCALE = 5
 WIDTH = 21
 HEIGHT = 15
+PANEL_WIDTH = 200  # extra UI panel width in pixels
 
 pygame.init()
 font = pygame.font.Font(None, 36) 
-screen = pygame.display.set_mode((WIDTH*TILE_SIZE*SCALE, HEIGHT*TILE_SIZE*SCALE))
+screen = pygame.display.set_mode((WIDTH*TILE_SIZE*SCALE + PANEL_WIDTH, HEIGHT*TILE_SIZE*SCALE))
 pygame.display.set_caption("Pac-Vision Maze")
 clock = pygame.time.Clock()
+
+# UI helpers
+def load_life_icon(path, size):
+    try:
+        img = pygame.image.load(path).convert_alpha()
+        return pygame.transform.scale(img, (size, size))
+    except pygame.error:
+        surf = pygame.Surface((size, size), pygame.SRCALPHA)
+        pygame.draw.circle(surf, (255, 204, 0), (size//2, size//2), size//2 - 2)
+        return surf
+
+LIFE_ICON_SIZE = 24
+LIFE_ICON = load_life_icon("assets/pac_man/PacManLife.png", LIFE_ICON_SIZE)
 
 class MazeGenerator:
     def __init__(self, width, height, loop_chance=0.1):
@@ -241,6 +325,38 @@ def create_fallback_eaten_sprite(scale):
     
     return surface
 
+# --- Pathfinding helpers for AI ---
+_CACHED_PACMAP = None
+_CACHED_PACPOS = None
+
+def compute_distance_map(maze, sx, sy):
+    """Compute BFS distance map from (sx, sy) to all reachable tiles.
+    Walls get -1, unreachable remain -1.
+    """
+    rows, cols = len(maze), len(maze[0])
+    dist = [[-1 for _ in range(cols)] for _ in range(rows)]
+    if not (0 <= sy < rows and 0 <= sx < cols) or maze[sy][sx] == '#':
+        return dist
+    q = deque()
+    dist[sy][sx] = 0
+    q.append((sx, sy))
+    while q:
+        x, y = q.popleft()
+        for dx, dy in ((1,0),(-1,0),(0,1),(0,-1)):
+            nx, ny = x + dx, y + dy
+            if 0 <= ny < rows and 0 <= nx < cols and maze[ny][nx] != '#' and dist[ny][nx] == -1:
+                dist[ny][nx] = dist[y][x] + 1
+                q.append((nx, ny))
+    return dist
+
+def get_pacman_distance_map(maze, sx, sy):
+    global _CACHED_PACMAP, _CACHED_PACPOS
+    if _CACHED_PACPOS == (sx, sy) and _CACHED_PACMAP is not None:
+        return _CACHED_PACMAP
+    _CACHED_PACMAP = compute_distance_map(maze, sx, sy)
+    _CACHED_PACPOS = (sx, sy)
+    return _CACHED_PACMAP
+
 def get_neighbors(maze, x, y):
     rows, cols = len(maze), len(maze[0])
     neighbors = {
@@ -349,6 +465,7 @@ def get_wall_sprite_parts(maze, x, y, sprites):
     return parts
 
 def draw_maze(screen, maze, sprites):
+    pellets_remaining = 0
     for y, row in enumerate(maze):
         for x, cell in enumerate(row):
             px, py = x*TILE_SIZE*SCALE, y*TILE_SIZE*SCALE
@@ -357,12 +474,14 @@ def draw_maze(screen, maze, sprites):
                 for img, pos in parts:
                     screen.blit(img, pos)
             elif cell == '.':
+                pellets_remaining += 1
                 if "pellets" in sprites:
                     screen.blit(sprites["pellets"], (px, py))
                 else:
                     center_x = px + TILE_SIZE*SCALE//2
                     center_y = py + TILE_SIZE*SCALE//2
                     pygame.draw.circle(screen, (255, 255, 0), (center_x, center_y), 3)
+    return pellets_remaining
 
 class PacMan:
     def __init__(self, maze, sprites, tile_size, scale):
@@ -372,6 +491,7 @@ class PacMan:
         self.scale = scale
         self.pixel_size = tile_size * scale
         self.score = 0  # Add score tracking
+        self.lives = 3  # Track lives for UI
 
         # find spawn
         spawn = None
@@ -487,6 +607,49 @@ class PacMan:
 
         pygame.draw.polygon(surface, (0, 0, 0), mouth_points)
         
+class Cherry:
+    def __init__(self, maze, tile_size, scale, image_path):
+        self.maze = maze
+        self.tile_size = tile_size
+        self.scale = scale
+        self.pixel_size = tile_size * scale
+        self.active = False
+        self.grid_x = 0
+        self.grid_y = 0
+        # Load sprite
+        try:
+            img = pygame.image.load(image_path).convert_alpha()
+            w, h = img.get_size()
+            # Scale to one tile
+            self.image = pygame.transform.scale(img, (self.pixel_size, self.pixel_size))
+        except pygame.error as e:
+            # Fallback simple red cherry circle
+            surf = pygame.Surface((self.pixel_size, self.pixel_size), pygame.SRCALPHA)
+            center = self.pixel_size // 2
+            pygame.draw.circle(surf, (220, 0, 0), (center, center), self.pixel_size // 3)
+            pygame.draw.line(surf, (0, 160, 0), (center, center - self.pixel_size // 3), (center + self.pixel_size // 6, center - self.pixel_size // 2), 3)
+            self.image = surf
+
+    def spawn_random(self):
+        floor_tiles = []
+        for y, row in enumerate(self.maze):
+            for x, c in enumerate(row):
+                if c != '#':
+                    floor_tiles.append((x, y))
+        if floor_tiles:
+            self.grid_x, self.grid_y = random.choice(floor_tiles)
+            self.active = True
+
+    def consume(self):
+        self.active = False
+
+    def draw(self, surface):
+        if not self.active:
+            return
+        px = self.grid_x * self.pixel_size
+        py = self.grid_y * self.pixel_size
+        surface.blit(self.image, (px, py))
+
 class Ghost:
     def __init__(self, maze, tile_size, scale, ghost_sprites, color, detection_range=6):
         self.maze = maze
@@ -528,6 +691,8 @@ class Ghost:
         # patrol behavior
         self.patrol_timer = 0
         self.patrol_direction_change = 60
+        self.patrol_points = []
+        self.patrol_index = 0
 
         # Animation state
         self.anim_timer = 0
@@ -546,6 +711,50 @@ class Ghost:
         self.respawn_delay = 600  # 10 seconds
         self.original_spawn_x = self.grid_x
         self.original_spawn_y = self.grid_y
+
+        # Build patrol waypoints near corners to create varied routes
+        self._build_patrol_points()
+        # Distribute initial waypoint by color
+        color_index_map = {"blue": 0, "pink": 1, "orange": 2, "red": 3}
+        self.patrol_index = color_index_map.get(self.color, 0) % max(1, len(self.patrol_points))
+
+    def _is_floor(self, x, y):
+        rows, cols = len(self.maze), len(self.maze[0])
+        return 0 <= y < rows and 0 <= x < cols and self.maze[y][x] != '#'
+
+    def _find_nearest_floor(self, tx, ty, max_radius=5):
+        """Find nearest non-wall tile around (tx, ty)."""
+        if self._is_floor(tx, ty):
+            return (tx, ty)
+        rows, cols = len(self.maze), len(self.maze[0])
+        for r in range(1, max_radius + 1):
+            for dy in range(-r, r + 1):
+                for dx in range(-r, r + 1):
+                    x, y = tx + dx, ty + dy
+                    if 0 <= y < rows and 0 <= x < cols and self._is_floor(x, y):
+                        return (x, y)
+        # fallback to current position
+        return (self.grid_x, self.grid_y)
+
+    def _build_patrol_points(self):
+        rows, cols = len(self.maze), len(self.maze[0])
+        approx_points = [
+            (int(cols * 0.1), int(rows * 0.1)),
+            (int(cols * 0.9)-1, int(rows * 0.1)),
+            (int(cols * 0.1), int(rows * 0.9)-1),
+            (int(cols * 0.9)-1, int(rows * 0.9)-1),
+        ]
+        pts = []
+        for (tx, ty) in approx_points:
+            pts.append(self._find_nearest_floor(tx, ty, max_radius=8))
+        # Remove duplicates while preserving order
+        seen = set()
+        unique = []
+        for p in pts:
+            if p not in seen:
+                unique.append(p)
+                seen.add(p)
+        self.patrol_points = unique if unique else [(self.grid_x, self.grid_y)]
 
     def try_move(self, dx, dy):
         nx, ny = self.grid_x + dx, self.grid_y + dy
@@ -598,6 +807,20 @@ class Ghost:
                 moves.append((dx, dy))
         return moves
 
+    def is_walkable(self, x, y):
+        rows, cols = len(self.maze), len(self.maze[0])
+        return 0 <= y < rows and 0 <= x < cols and self.maze[y][x] != '#'
+
+    def moves_from(self, x, y, exclude=None):
+        dirs = []
+        for dx, dy in ((1,0),(-1,0),(0,1),(0,-1)):
+            if exclude is not None and (dx, dy) == exclude:
+                continue
+            nx, ny = x + dx, y + dy
+            if self.is_walkable(nx, ny):
+                dirs.append((dx, dy))
+        return dirs
+
     def choose_chase_direction(self, pacman_x, pacman_y):
         """Choose best direction to chase pacman"""
         valid_moves = self.get_valid_moves()
@@ -618,35 +841,96 @@ class Ghost:
         return best_move if best_move else (0, 0)
 
     def choose_flee_direction(self, pacman_x, pacman_y):
-        """Choose direction to flee from pacman when weakened"""
+        """Choose a flee direction using BFS distances away from Pac-Man, avoiding dead-ends.
+        Prefers moves that increase maze-distance from Pac-Man and that don't lead into corners.
+        """
         valid_moves = self.get_valid_moves()
         if not valid_moves:
             return (0, 0)
+
+        # Avoid reversing if possible
+        reverse = (-self.dir[0], -self.dir[1])
+        candidates = [m for m in valid_moves if m != reverse] or valid_moves
+
+        dist_map = get_pacman_distance_map(self.maze, pacman_x, pacman_y)
 
         best_move = None
-        best_distance = 0
-        
-        for dx, dy in valid_moves:
-            new_x = self.grid_x + dx
-            new_y = self.grid_y + dy
-            distance = math.sqrt((pacman_x - new_x)**2 + (pacman_y - new_y)**2)
-            if distance > best_distance:
-                best_distance = distance
+        best_score = -1e9
+
+        for dx, dy in candidates:
+            nx, ny = self.grid_x + dx, self.grid_y + dy
+            base = dist_map[ny][nx] if 0 <= ny < len(dist_map) and 0 <= nx < len(dist_map[0]) else -1
+            if base < 0:
+                continue
+
+            # Penalize moving into dead-ends (degree <=1 when excluding going back)
+            back = (-dx, -dy)
+            degree = len(self.moves_from(nx, ny, exclude=back))
+            penalty = 2 if degree <= 1 else 0
+
+            # One-step lookahead: prefer tiles whose next moves keep increasing distance
+            lookahead_best = base
+            for ndx, ndy in self.moves_from(nx, ny, exclude=back):
+                nnx, nny = nx + ndx, ny + ndy
+                val = dist_map[nny][nnx] if 0 <= nny < len(dist_map) and 0 <= nnx < len(dist_map[0]) else -1
+                if val > lookahead_best:
+                    lookahead_best = val
+
+            score = base - penalty + 0.1 * lookahead_best
+            # Small noise to break ties
+            score += random.uniform(-0.05, 0.05)
+
+            if score > best_score:
+                best_score = score
                 best_move = (dx, dy)
-        
-        return best_move if best_move else (0, 0)
+
+        return best_move if best_move else random.choice(candidates)
 
     def choose_patrol_direction(self):
-        """Choose direction for patrol behavior"""
+        """Smarter patrol: steer toward patrol waypoints, avoid immediate reversals, add randomness."""
         valid_moves = self.get_valid_moves()
         if not valid_moves:
             return (0, 0)
 
-        # Prefer to continue in current direction if possible
-        if self.dir in valid_moves and random.random() < 0.7:
+        # Avoid reversing unless forced
+        reverse = (-self.dir[0], -self.dir[1])
+        candidates = [m for m in valid_moves if m != reverse]
+        if not candidates:
+            candidates = valid_moves
+
+        # Occasionally keep going straight to reduce jitter
+        if self.dir in candidates and random.random() < 0.6:
             return self.dir
 
-        return random.choice(valid_moves)
+        # If we have patrol targets, bias toward current target
+        target = None
+        if self.patrol_points:
+            target = self.patrol_points[self.patrol_index % len(self.patrol_points)]
+
+        if target is not None:
+            tx, ty = target
+            best = None
+            best_dist = float('inf')
+            # Small chance to explore
+            explore = random.random() < 0.15
+            for dx, dy in candidates:
+                nx = self.grid_x + dx
+                ny = self.grid_y + dy
+                dist = (tx - nx)**2 + (ty - ny)**2
+                # choose the move that minimizes distance, with light random tie-breaking
+                if explore:
+                    # Randomly perturb distance to explore
+                    dist *= random.uniform(0.9, 1.2)
+                if dist < best_dist - 1e-6:
+                    best_dist = dist
+                    best = (dx, dy)
+                elif abs(dist - best_dist) <= 1e-6 and random.random() < 0.5:
+                    best = (dx, dy)
+            if best:
+                return best
+
+        # Fallback random choice
+        return random.choice(candidates)
 
     def get_direction_name(self, dx, dy):
         """Convert direction tuple to direction name"""
@@ -660,10 +944,13 @@ class Ghost:
             return "up"
         return "down"  # default
 
-    def make_weakened(self):
+    def make_weakened(self, duration_ticks=None):
         """Make the ghost weakened (vulnerable to pacman)"""
         if self.state != "eaten":
             self.state = "weakened"
+            # Allow custom duration (e.g., from cherry power-up)
+            if duration_ticks is not None:
+                self.weakened_duration = duration_ticks
             self.weakened_timer = self.weakened_duration
             self.blink_timer = 0
 
@@ -673,7 +960,7 @@ class Ghost:
             self.state = "eaten"
             self.respawn_timer = self.respawn_delay
             self.fall_y_offset = 0
-            # Keep using weakened sprites while falling
+            # No drawing while eaten
             return True
         return False
 
@@ -687,8 +974,7 @@ class Ghost:
 
         # Handle different states
         if self.state == "eaten":
-            # Ghost is falling and will respawn
-            self.fall_y_offset += 3  # Fall speed
+            # Eaten ghosts are invisible; just countdown to respawn
             self.respawn_timer -= 1
             if self.respawn_timer <= 0:
                 # Respawn ghost
@@ -711,7 +997,8 @@ class Ghost:
             # Check if pacman caught the ghost
             if (abs(pacman.grid_x - self.grid_x) <= 1 and 
                 abs(pacman.grid_y - self.grid_y) <= 1):
-                self.get_eaten()
+                if self.get_eaten():
+                    pacman.eat_ghost()
                 return
 
         # Normal AI behavior (patrol/chase)
@@ -772,18 +1059,13 @@ class Ghost:
         px = int(self.x)
         py = int(self.y) + self.fall_y_offset
 
-        # Don't draw if completely off screen (respawning)
-        if self.state == "eaten" and self.fall_y_offset > HEIGHT * TILE_SIZE * SCALE:
+        # When eaten, ghost should vanish immediately (no animation/sprite)
+        if self.state == "eaten":
             return
 
         current_sprite = None
         
-        if self.state == "eaten":
-            # Show weakened sprite while falling (no separate eaten sprites)
-            weakened_sprites = self.ghost_sprites[self.color]["weakened"]
-            if weakened_sprites:
-                current_sprite = weakened_sprites[self.anim_frame % len(weakened_sprites)]
-        elif self.state == "weakened":
+        if self.state == "weakened":
             # Show weakened sprite with blinking effect
             time_left = self.weakened_timer
             should_blink = (time_left <= self.weakened_warning_time and 
@@ -837,6 +1119,10 @@ detection_ranges = [6, 5, 7, 6]
 
 pacman = PacMan(maze, sprites, TILE_SIZE, SCALE)
 
+# Cherry power-up
+cherry = Cherry(maze, TILE_SIZE, SCALE, "assets/ghost/power_up/cherry.png")
+cherry.spawn_random()
+
 for i in range(4):
     color = ghost_colors[i]
     ghost = Ghost(maze, TILE_SIZE, SCALE, ghost_sprites, color, detection_range=detection_ranges[i])
@@ -872,20 +1158,30 @@ while running:
     pacman.handle_input_event()
     pacman.update()
     
+    # Cherry collision check: trigger frightened ghosts for ~20 seconds
+    if cherry.active and pacman.grid_x == cherry.grid_x and pacman.grid_y == cherry.grid_y:
+        cherry.consume()
+        frightened_duration = 10 * 60  # ~10 seconds at 60 FPS
+        for ghost in ghosts:
+            ghost.make_weakened(frightened_duration)
+    
     # Update all ghosts
     for ghost in ghosts:
         ghost.update(pacman)
 
     screen.fill((0, 0, 0))
     pellets_remaining = draw_maze(screen, maze, sprites)
+    
+    # Draw cherry (if active)
+    cherry.draw(screen)
     pacman.draw(screen)
     
     # Draw all ghosts
     for ghost in ghosts:
         ghost.draw(screen)
     
-    # Draw score and game info
-    draw_game_info(screen, pacman.score, pellets_remaining)
+    # Draw side UI panel
+    draw_ui_panel(screen, pacman, pellets_remaining, ghosts, cherry, clock)
     
     pygame.display.flip()
     clock.tick(60)
