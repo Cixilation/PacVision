@@ -30,7 +30,7 @@ def draw_game_info(screen, score, pellets_remaining):
         inst_text = small_font.render(instruction, True, (200, 200, 200))
         screen.blit(inst_text, (10, HEIGHT*TILE_SIZE*SCALE - 100 + i * 20))
 
-def draw_ui_panel(surface, pacman, pellets_remaining, ghosts, cherry, clock):
+def draw_ui_panel(surface, pacman, pellets_remaining, ghosts, fruits, clock):
     panel_x = WIDTH*TILE_SIZE*SCALE
     panel_h = HEIGHT*TILE_SIZE*SCALE
     # Background panel
@@ -61,9 +61,9 @@ def draw_ui_panel(surface, pacman, pellets_remaining, ghosts, cherry, clock):
         surface.blit(LIFE_ICON, (cursor_x + i*(LIFE_ICON_SIZE+6), y))
     y += LIFE_ICON_SIZE + 10
 
-    cherry_status = "On board" if (cherry and cherry.active) else "—"
-    cherry_txt = medium.render(f"Cherry: {cherry_status}", True, (255, 140, 140))
-    surface.blit(cherry_txt, (cursor_x, y)); y += 24
+    active_fruits = sum(1 for f in fruits if f.active)
+    fruits_txt = medium.render(f"Fruits: {active_fruits}", True, (255, 140, 140))
+    surface.blit(fruits_txt, (cursor_x, y)); y += 24
 
     # Frightened timer (max among ghosts)
     max_timer = 0
@@ -109,6 +109,26 @@ SCALE = 5
 WIDTH = 21
 HEIGHT = 15
 PANEL_WIDTH = 200  # extra UI panel width in pixels
+
+# --- Tuning knobs for overall game speed (keep FPS at 60 to preserve real-time timers) ---
+PACMAN_MOVE_DELAY = 12          # frames per tile step (was 6)
+GHOST_MOVE_DELAY = 16           # frames per tile step (was 8)
+GHOST_ANIM_FRAME_TICKS = 30     # frames per sprite frame (was 15)
+GHOST_PATROL_DIR_CHANGE = 90    # frames between patrol direction reconsideration (was 60)
+PACMAN_MOUTH_SPEED = 0.10       # radians/frame multiplier for mouth animation (was 0.20)
+# Global pellet tracking to stabilize win detection
+pellets_left = 0
+initial_pellets = 0
+
+# Power-up and spawn tuning
+FRUITS_COUNT = 4
+MIN_GHOST_SPAWN_DIST = 6  # tiles away from Pac-Man spawn
+MIN_FRUIT_SPAWN_DIST = 6  # minimum Manhattan distance from Pac-Man spawn
+MIN_FRUIT_SEPARATION = 6  # minimum Manhattan distance between fruits (ignore walls)
+# Use cherry for all power-ups
+FRUIT_IMAGE_PATHS = [
+    "assets/ghost/power_up/cherry.png"
+]
 
 pygame.init()
 font = pygame.font.Font(None, 36) 
@@ -504,6 +524,8 @@ class PacMan:
         if not spawn:
             spawn = (1, 1)
 
+        # Remember spawn
+        self.spawn_x, self.spawn_y = spawn
         self.grid_x, self.grid_y = spawn
         self.x = self.grid_x * self.pixel_size
         self.y = self.grid_y * self.pixel_size
@@ -512,11 +534,20 @@ class PacMan:
         self.dir = (0, 0)
         self.pending_dir = (0, 0)
         self.move_cooldown = 0
-        self.move_delay = 6
+        self.move_delay = PACMAN_MOVE_DELAY
 
         # animation state
         self.mouth_timer = 0
         self.mouth_phase = 0.0
+
+    def reset_position(self):
+        """Reset Pac-Man to spawn and stop movement."""
+        self.grid_x, self.grid_y = self.spawn_x, self.spawn_y
+        self.x = self.grid_x * self.pixel_size
+        self.y = self.grid_y * self.pixel_size
+        self.dir = (0, 0)
+        self.pending_dir = (0, 0)
+        self.move_cooldown = 0
 
     def eat_pellet(self):
         """Called when pacman eats a pellet"""
@@ -567,7 +598,7 @@ class PacMan:
             else:
                 self.move_cooldown -= 1
         self.mouth_timer += 1
-        self.mouth_phase = (math.sin(self.mouth_timer * 0.2) + 1) / 2
+        self.mouth_phase = (math.sin(self.mouth_timer * PACMAN_MOUTH_SPEED) + 1) / 2
 
     def draw(self, surface):
         px = int(self.x)
@@ -640,6 +671,12 @@ class Cherry:
             self.grid_x, self.grid_y = random.choice(floor_tiles)
             self.active = True
 
+    def set_position(self, gx, gy):
+        """Place fruit at a specific grid tile and activate it."""
+        self.grid_x = gx
+        self.grid_y = gy
+        self.active = True
+
     def consume(self):
         self.active = False
 
@@ -679,7 +716,7 @@ class Ghost:
         # movement state
         self.dir = (0, 0)
         self.move_cooldown = 0
-        self.move_delay = 8
+        self.move_delay = GHOST_MOVE_DELAY
 
         # AI state
         self.state = "patrol"  # "patrol", "chase", "weakened", "eaten", "respawning"
@@ -690,7 +727,7 @@ class Ghost:
         
         # patrol behavior
         self.patrol_timer = 0
-        self.patrol_direction_change = 60
+        self.patrol_direction_change = GHOST_PATROL_DIR_CHANGE
         self.patrol_points = []
         self.patrol_index = 0
 
@@ -968,7 +1005,7 @@ class Ghost:
         """Update ghost AI and movement"""
         # Update timers
         self.anim_timer += 1
-        if self.anim_timer >= 15:  # Change frame every 15 ticks
+        if self.anim_timer >= GHOST_ANIM_FRAME_TICKS:  # Change frame based on tuning
             self.anim_timer = 0
             self.anim_frame = (self.anim_frame + 1) % 2
 
@@ -1104,6 +1141,155 @@ class Ghost:
             pygame.draw.rect(surface, (255, 0, 0), 
                            (center_x - bar_width//2, center_y, bar_width * time_ratio, bar_height))
 
+# --- Level management and win screen ---
+def show_win_screen(surface, score, level, duration_ms=2000):
+    start_ticks = pygame.time.get_ticks()
+    panel_w = WIDTH * TILE_SIZE * SCALE + PANEL_WIDTH
+    panel_h = HEIGHT * TILE_SIZE * SCALE
+
+    title_font = pygame.font.Font(None, 64)
+    small_font = pygame.font.Font(None, 32)
+
+    overlay = pygame.Surface((panel_w, panel_h), pygame.SRCALPHA)
+    overlay.fill((0, 0, 0, 180))
+
+    text1 = title_font.render("Level Complete!", True, (255, 255, 255))
+    text2 = small_font.render(f"Score: {score}", True, (255, 215, 0))
+    text3 = small_font.render("Starting next level...", True, (200, 200, 200))
+
+    while pygame.time.get_ticks() - start_ticks < duration_ms:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+
+        surface.blit(overlay, (0, 0))
+        cx = panel_w // 2
+        cy = panel_h // 2
+        surface.blit(text1, (cx - text1.get_width()//2, cy - 60))
+        surface.blit(text2, (cx - text2.get_width()//2, cy))
+        surface.blit(text3, (cx - text3.get_width()//2, cy + 40))
+        pygame.display.flip()
+        pygame.time.delay(16)
+
+def start_new_level(keep_score=0, keep_lives=3):
+    """Generate a new maze and rebuild entities; preserve score/lives."""
+    global maze, pacman, ghosts, fruits, _CACHED_PACMAP, _CACHED_PACPOS
+    _CACHED_PACMAP = None
+    _CACHED_PACPOS = None
+
+    gen = MazeGenerator(WIDTH, HEIGHT, loop_chance=0.2)
+    maze = gen.generate()
+
+    # Recreate Pac-Man and carry over score/lives
+    pacman = PacMan(maze, sprites, TILE_SIZE, SCALE)
+    pacman.score = keep_score
+    pacman.lives = keep_lives
+
+    # Recreate ghosts
+    ghosts.clear()
+    for i in range(len(ghost_colors)):
+        color = ghost_colors[i]
+        ghost = Ghost(maze, TILE_SIZE, SCALE, ghost_sprites, color, detection_range=detection_ranges[i])
+        ghosts.append(ghost)
+
+    # Spread out ghost spawn positions
+    spawn_positions = []
+    for y, row in enumerate(maze):
+        for x, c in enumerate(row):
+            if c == '.':
+                spawn_positions.append((x, y))
+
+    if len(spawn_positions) >= len(ghosts) + 1:  # +1 for pacman
+        for i, ghost in enumerate(ghosts):
+            idx = min(len(spawn_positions) - 1, (i + 1) * max(1, len(spawn_positions) // (len(ghosts) + 1)))
+            ghost.grid_x, ghost.grid_y = spawn_positions[idx]
+            ghost.x = ghost.grid_x * ghost.pixel_size
+            ghost.y = ghost.grid_y * ghost.pixel_size
+            ghost.original_spawn_x = ghost.grid_x
+            ghost.original_spawn_y = ghost.grid_y
+
+    # Create multiple fruits on tiles a minimum distance away from Pac-Man's spawn
+    floor_tiles = [(x, y) for y, row in enumerate(maze) for x, c in enumerate(row) if c != '#']
+    pac_spawn = (pacman.spawn_x, pacman.spawn_y)
+
+    def manhattan(a, b):
+        return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+    far_tiles = [t for t in floor_tiles if manhattan(t, pac_spawn) >= MIN_FRUIT_SPAWN_DIST]
+
+    # Fallback: if not enough far tiles, pick the farthest available tiles
+    if len(far_tiles) < FRUITS_COUNT:
+        candidate_tiles = sorted(floor_tiles, key=lambda t: manhattan(t, pac_spawn), reverse=True)
+    else:
+        candidate_tiles = far_tiles[:]
+
+    # Select fruit positions with minimum separation from each other
+    random.shuffle(candidate_tiles)
+    target = min(FRUITS_COUNT, len(candidate_tiles))
+    selected_tiles = []
+
+    # First pass: enforce strict separation
+    for t in candidate_tiles:
+        if len(selected_tiles) >= target:
+            break
+        if all(manhattan(t, s) >= MIN_FRUIT_SEPARATION for s in selected_tiles):
+            selected_tiles.append(t)
+
+    # Second pass (fallback): greedily maximize distance to already selected to fill remaining
+    if len(selected_tiles) < target:
+        remaining = [t for t in candidate_tiles if t not in selected_tiles]
+        while len(selected_tiles) < target and remaining:
+            # Choose the tile that maximizes the min distance to any selected tile
+            def min_dist_to_selected(tile):
+                return min((manhattan(tile, s) for s in selected_tiles), default=9999)
+            best_tile = max(remaining, key=min_dist_to_selected)
+            selected_tiles.append(best_tile)
+            remaining.remove(best_tile)
+
+    fruits = []
+    for i, (fx, fy) in enumerate(selected_tiles[:target]):
+        img_path = FRUIT_IMAGE_PATHS[i % len(FRUIT_IMAGE_PATHS)]
+        fruit = Cherry(maze, TILE_SIZE, SCALE, img_path)
+        fruit.set_position(fx, fy)
+        fruits.append(fruit)
+
+    return pacman, ghosts, maze, fruits
+
+def show_game_over_screen(surface, score, duration_ms=2000):
+    panel_w = WIDTH * TILE_SIZE * SCALE + PANEL_WIDTH
+    panel_h = HEIGHT * TILE_SIZE * SCALE
+    title_font = pygame.font.Font(None, 64)
+    small_font = pygame.font.Font(None, 32)
+    overlay = pygame.Surface((panel_w, panel_h), pygame.SRCALPHA)
+    overlay.fill((0, 0, 0, 200))
+    text1 = title_font.render("Game Over", True, (255, 80, 80))
+    text2 = small_font.render(f"Score: {score}", True, (255, 215, 0))
+    text3 = small_font.render("Restarting...", True, (200, 200, 200))
+    start = pygame.time.get_ticks()
+    while pygame.time.get_ticks() - start < duration_ms:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+        surface.blit(overlay, (0, 0))
+        cx = panel_w // 2
+        cy = panel_h // 2
+        surface.blit(text1, (cx - text1.get_width()//2, cy - 60))
+        surface.blit(text2, (cx - text2.get_width()//2, cy))
+        surface.blit(text3, (cx - text3.get_width()//2, cy + 40))
+        pygame.display.flip()
+        pygame.time.delay(16)
+
+def reset_ghosts_to_spawn(ghosts):
+    for g in ghosts:
+        g.state = "patrol"
+        g.grid_x = g.original_spawn_x
+        g.grid_y = g.original_spawn_y
+        g.x = g.grid_x * g.pixel_size
+        g.y = g.grid_y * g.pixel_size
+        g.dir = (0, 0)
+        g.move_cooldown = 0
+
 # Initialize game
 gen = MazeGenerator(WIDTH, HEIGHT, loop_chance=0.2)
 maze = gen.generate()
@@ -1116,33 +1302,9 @@ ghost_colors = ["blue", "pink", "orange", "red"]
 ghosts = []
 detection_ranges = [6, 5, 7, 6]
 
-
-pacman = PacMan(maze, sprites, TILE_SIZE, SCALE)
-
-# Cherry power-up
-cherry = Cherry(maze, TILE_SIZE, SCALE, "assets/ghost/power_up/cherry.png")
-cherry.spawn_random()
-
-for i in range(4):
-    color = ghost_colors[i]
-    ghost = Ghost(maze, TILE_SIZE, SCALE, ghost_sprites, color, detection_range=detection_ranges[i])
-    ghosts.append(ghost)
-
-# Spread out ghost spawn positions
-spawn_positions = []
-for y, row in enumerate(maze):
-    for x, c in enumerate(row):
-        if c == '.':
-            spawn_positions.append((x, y))
-
-if len(spawn_positions) >= len(ghosts) + 1:  # +1 for pacman
-    for i, ghost in enumerate(ghosts):
-        spawn_idx = min(len(spawn_positions) - 1, (i + 1) * max(1, len(spawn_positions) // (len(ghosts) + 1)))
-        ghost.grid_x, ghost.grid_y = spawn_positions[spawn_idx]
-        ghost.x = ghost.grid_x * ghost.pixel_size
-        ghost.y = ghost.grid_y * ghost.pixel_size
-        ghost.original_spawn_x = ghost.grid_x
-        ghost.original_spawn_y = ghost.grid_y
+# Start first level
+level = 1
+pacman, ghosts, maze, fruits = start_new_level(keep_score=0, keep_lives=3)
 
 running = True
 while running:
@@ -1158,12 +1320,13 @@ while running:
     pacman.handle_input_event()
     pacman.update()
     
-    # Cherry collision check: trigger frightened ghosts for ~20 seconds
-    if cherry.active and pacman.grid_x == cherry.grid_x and pacman.grid_y == cherry.grid_y:
-        cherry.consume()
-        frightened_duration = 10 * 60  # ~10 seconds at 60 FPS
-        for ghost in ghosts:
-            ghost.make_weakened(frightened_duration)
+    # Fruit collision check: trigger frightened ghosts for ~10 seconds
+    frightened_duration = 10 * 60
+    for fruit in fruits:
+        if fruit.active and pacman.grid_x == fruit.grid_x and pacman.grid_y == fruit.grid_y:
+            fruit.consume()
+            for ghost in ghosts:
+                ghost.make_weakened(frightened_duration)
     
     # Update all ghosts
     for ghost in ghosts:
@@ -1172,16 +1335,42 @@ while running:
     screen.fill((0, 0, 0))
     pellets_remaining = draw_maze(screen, maze, sprites)
     
-    # Draw cherry (if active)
-    cherry.draw(screen)
+    # Draw fruits (if active)
+    for fruit in fruits:
+        fruit.draw(screen)
     pacman.draw(screen)
     
     # Draw all ghosts
     for ghost in ghosts:
         ghost.draw(screen)
+
+    # Collision: if any non-weakened, non-eaten ghost touches Pac-Man, Pac-Man dies
+    pac_dead = False
+    for ghost in ghosts:
+        if ghost.state not in ("weakened", "eaten"):
+            if pacman.grid_x == ghost.grid_x and pacman.grid_y == ghost.grid_y:
+                pac_dead = True
+                break
+    if pac_dead:
+        pacman.lives -= 1
+        if pacman.lives <= 0:
+            show_game_over_screen(screen, pacman.score)
+            # Restart from level 1
+            level = 1
+            pacman, ghosts, maze, fruits = start_new_level(keep_score=0, keep_lives=3)
+        else:
+            # Reset positions and continue
+            pacman.reset_position()
+            reset_ghosts_to_spawn(ghosts)
     
     # Draw side UI panel
-    draw_ui_panel(screen, pacman, pellets_remaining, ghosts, cherry, clock)
+    draw_ui_panel(screen, pacman, pellets_remaining, ghosts, fruits, clock)
+
+    # Win check: if all pellets eaten, show win screen and start new level
+    if pellets_remaining == 0:
+        show_win_screen(screen, pacman.score, level)
+        level += 1
+        pacman, ghosts, maze, fruits = start_new_level(keep_score=pacman.score, keep_lives=pacman.lives)
     
     pygame.display.flip()
     clock.tick(60)
