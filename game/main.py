@@ -1,6 +1,40 @@
 import os, random, pygame, sys, math
 from collections import deque
 
+import threading
+import cv2
+
+from AI.predict import predict_gesture, close_pipeline
+
+class GestureController:
+    def __init__(self, camera_index=0):
+        self.cap = cv2.VideoCapture(camera_index)
+        if not self.cap.isOpened():
+            raise RuntimeError("Hand camera not available")
+        self._direction = (0, 0)
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    @property
+    def direction(self):
+        return self._direction
+
+    def _loop(self):
+        while self._running:
+            ok, frame = self.cap.read()
+            if not ok:
+                continue
+            frame = cv2.flip(frame, 1)
+            pred = predict_gesture(frame)
+            self._direction = pred.vector
+
+    def stop(self):
+        self._running = False
+        self._thread.join(timeout=1.0)
+        self.cap.release()
+        close_pipeline()
+
 def draw_score(screen, score):
     """Draw the score outside the maze area"""
     score_text = font.render(f"Score: {score}", True, (255, 255, 255))
@@ -568,7 +602,11 @@ class PacMan:
             return True
         return False
 
-    def handle_input_event(self):
+    def handle_input_event(self, gesture_direction=None):
+        if gesture_direction and gesture_direction != (0, 0):
+            self.pending_dir = gesture_direction
+            return
+    
         keys = pygame.key.get_pressed()
         if keys[pygame.K_RIGHT]:
             self.pending_dir = (1, 0)
@@ -1305,6 +1343,7 @@ detection_ranges = [6, 5, 7, 6]
 # Start first level
 level = 1
 pacman, ghosts, maze, fruits = start_new_level(keep_score=0, keep_lives=3)
+gesture_controller = GestureController()
 
 running = True
 while running:
@@ -1375,5 +1414,6 @@ while running:
     pygame.display.flip()
     clock.tick(60)
 
+gesture_controller.stop()
 pygame.quit()
 sys.exit()
