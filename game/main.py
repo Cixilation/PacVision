@@ -4,6 +4,13 @@ from collections import deque
 import threading
 import cv2
 
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from AI.predict import predict_gesture, close_pipeline
 
 class GestureController:
@@ -1356,7 +1363,7 @@ while running:
                 for ghost in ghosts:
                     ghost.make_weakened()
 
-    pacman.handle_input_event()
+    pacman.handle_input_event(gesture_controller.direction)
     pacman.update()
     
     # Fruit collision check: trigger frightened ghosts for ~10 seconds
