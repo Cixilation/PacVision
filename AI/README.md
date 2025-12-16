@@ -43,11 +43,11 @@ pip install -r requirements.txt
 python collect_landmarks.py
 ```
 Controls:
-- Keys `1-4` set the current label (`up`, `down`, `left`, `right`).
+- Keys `1-5` set the current label (`up`, `down`, `left`, `right`, `pause`).
 - Press `c` to capture the current hand landmarks under the active label.
 - Press `q` to exit.
 
-Each capture appends one row to `datasets/hand_landmarks.csv` with 63 normalized landmark values (relative to the wrist origin) plus the label column. Use the CSV directly with scikit-learn, PyTorch, etc., to train an arrow-direction classifier.
+Each capture appends one row to `datasets/hand_landmarks.csv` with 63 normalized landmark values (relative to the wrist origin) plus the label column. Use the CSV directly with scikit-learn, PyTorch, etc., to train an arrow-direction + pause classifier.
 
 ### Train an arrow-direction classifier
 ```powershell
@@ -58,7 +58,7 @@ Outputs:
 - `AI/models/gesture_classifier.joblib`: Random Forest model + label encoder + feature names.
 - `AI/models/gesture_metrics.json`: validation accuracy, classification report, and confusion matrix.
 
-Adjust `--test-size` or `--estimators` to tweak split ratios and tree count. Re-run whenever you collect additional samples to keep the model up to date.
+Adjust `--test-size` or `--estimators` to tweak split ratios and tree count. Re-run whenever you collect additional samples (including the new `pause` label) to keep the model up to date.
 
 Notes:
 - This performs a digital crop/zoom. It does not control the physical camera lens focus.

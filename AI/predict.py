@@ -8,6 +8,15 @@ import mediapipe as mp
 import numpy as np
 from mediapipe.framework.formats import landmark_pb2
 
+# Allow running this file directly (so `python AI/predict.py` works)
+import sys
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+  sys.path.insert(0, str(ROOT))
+
+from AI.features import extract_features
+
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 DEFAULT_MODEL_PATH = MODELS_DIR / "gesture_classifier.joblib"
 
@@ -18,6 +27,7 @@ class GesturePrediction:
   confidence: float
   vector: Tuple[int, int]
   landmarks: Optional[landmark_pb2.NormalizedLandmarkList]
+  is_pause: bool = False
 
 
 _CLASSIFIER = None
@@ -77,6 +87,7 @@ def _vector_from_label(label: str) -> Tuple[int, int]:
     "LEFT": (-1, 0),
     "UP": (0, -1),
     "DOWN": (0, 1),
+    "PAUSE": (0, 0),
   }
   return mapping.get(label.upper(), (0, 0))
 
@@ -99,7 +110,8 @@ def predict_gesture(
     return GesturePrediction(label="none", confidence=0.0, vector=(0, 0), landmarks=None)
 
   hand_landmarks = results.multi_hand_landmarks[0]
-  features = normalize_landmarks(hand_landmarks.landmark).reshape(1, -1)
+  feat = extract_features(hand_landmarks.landmark)
+  features = np.array(feat, dtype=np.float32).reshape(1, -1)
 
   try:
     if hasattr(_CLASSIFIER, "predict_proba"):
@@ -120,6 +132,7 @@ def predict_gesture(
     confidence=confidence,
     vector=_vector_from_label(label),
     landmarks=hand_landmarks,
+    is_pause=label.lower() == "pause",
   )
 
 
