@@ -19,6 +19,11 @@ class GestureController:
         if not self.cap.isOpened():
             raise RuntimeError("Hand camera not available")
         self._direction = (0, 0)
+        self._label = "none"
+        self._frame = None
+        self._pause_active = False
+        self._pause_toggle_pending = False
+        self._lock = threading.Lock()
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -27,6 +32,27 @@ class GestureController:
     def direction(self):
         return self._direction
 
+    @property
+    def label(self):
+        return self._label
+
+    def get_frame(self):
+        with self._lock:
+            if self._frame is None:
+                return None
+            return self._frame.copy()
+
+    @property
+    def is_pause_active(self):
+        return self._pause_active
+
+    def consume_pause_toggle(self):
+        with self._lock:
+            if self._pause_toggle_pending:
+                self._pause_toggle_pending = False
+                return True
+        return False
+
     def _loop(self):
         while self._running:
             ok, frame = self.cap.read()
@@ -34,7 +60,15 @@ class GestureController:
                 continue
             frame = cv2.flip(frame, 1)
             pred = predict_gesture(frame)
+            with self._lock:
+                self._frame = frame.copy()
             self._direction = pred.vector
+            self._label = pred.label.lower()
+            pause_now = bool(pred.is_pause)
+            if pause_now and not self._pause_active:
+                with self._lock:
+                    self._pause_toggle_pending = True
+            self._pause_active = pause_now
 
     def stop(self):
         self._running = False
@@ -71,7 +105,7 @@ def draw_game_info(screen, score, pellets_remaining):
         inst_text = small_font.render(instruction, True, (200, 200, 200))
         screen.blit(inst_text, (10, HEIGHT*TILE_SIZE*SCALE - 100 + i * 20))
 
-def draw_ui_panel(surface, pacman, pellets_remaining, ghosts, fruits, clock):
+def draw_ui_panel(surface, pacman, pellets_remaining, ghosts, fruits, clock, *, paused, camera_surface=None, gesture_label=None):
     panel_x = WIDTH*TILE_SIZE*SCALE
     panel_h = HEIGHT*TILE_SIZE*SCALE
     # Background panel
@@ -84,8 +118,33 @@ def draw_ui_panel(surface, pacman, pellets_remaining, ghosts, fruits, clock):
     medium = pygame.font.Font(None, 28)
     large = font
 
+    # Camera preview pinned to top-right of the panel
+    preview_bottom = 12
+    cam_w, cam_h = CAMERA_PREVIEW_SIZE
+    cam_x = panel_x + PANEL_WIDTH - cam_w - 12
+    cam_y = 12
+    if camera_surface:
+        surface.blit(camera_surface, (cam_x, cam_y))
+        pygame.draw.rect(surface, (255, 255, 255), (cam_x - 2, cam_y - 2, cam_w + 4, cam_h + 4), 1)
+    else:
+        # Placeholder to make it obvious when no frame is available
+        placeholder = pygame.Surface((cam_w, cam_h))
+        placeholder.fill((40, 40, 60))
+        pygame.draw.line(placeholder, (120, 120, 120), (0, 0), (cam_w, cam_h), 2)
+        pygame.draw.line(placeholder, (120, 120, 120), (0, cam_h), (cam_w, 0), 2)
+        txt = small.render("No camera", True, (200, 200, 200))
+        placeholder.blit(txt, ((cam_w - txt.get_width()) // 2, (cam_h - txt.get_height()) // 2))
+        surface.blit(placeholder, (cam_x, cam_y))
+        pygame.draw.rect(surface, (255, 100, 100), (cam_x - 2, cam_y - 2, cam_w + 4, cam_h + 4), 1)
+    if gesture_label:
+        gesture_txt = small.render(f"Gesture: {gesture_label}", True, (200, 200, 200))
+        surface.blit(gesture_txt, (cam_x, cam_y + cam_h + 6))
+        preview_bottom = cam_y + cam_h + gesture_txt.get_height() + 10
+    else:
+        preview_bottom = cam_y + cam_h + 8
+
     cursor_x = panel_x + 12
-    y = 12
+    y = preview_bottom
 
     title = large.render("PacVision", True, (255, 255, 255))
     surface.blit(title, (cursor_x, y)); y += 36
@@ -133,12 +192,59 @@ def draw_ui_panel(surface, pacman, pellets_remaining, ghosts, fruits, clock):
     surface.blit(fps_txt, (cursor_x, y)); y += 26
 
     # Controls at bottom
-    controls = ["Controls:", "Arrows: Move", "Space: Frighten test"]
+    controls = ["Controls:", "Arrows: Move", "Space: Frighten test", "P: Pause"]
     base_y = panel_h - 18*len(controls) - 12
     for i, line in enumerate(controls):
         color = (220, 220, 220) if i == 0 else (180, 180, 180)
         txt = small.render(line, True, color)
         surface.blit(txt, (cursor_x, base_y + i*18))
+
+    # Pause button near bottom-right of panel
+    btn_w, btn_h = 120, 36
+    btn_x = panel_x + PANEL_WIDTH - btn_w - 16
+    btn_y = panel_h - btn_h - 16
+    btn_rect = pygame.Rect(btn_x, btn_y, btn_w, btn_h)
+    btn_color = (90, 150, 255) if not paused else (200, 120, 120)
+    pygame.draw.rect(surface, btn_color, btn_rect, border_radius=6)
+    pygame.draw.rect(surface, (255, 255, 255), btn_rect, 2, border_radius=6)
+    label = "Pause" if not paused else "Resume"
+    btn_text = medium.render(label, True, (0, 0, 0))
+    surface.blit(btn_text, (btn_x + (btn_w - btn_text.get_width()) // 2,
+                            btn_y + (btn_h - btn_text.get_height()) // 2))
+
+    return btn_rect
+
+
+def draw_pause_overlay(surface):
+    overlay = pygame.Surface(surface.get_size(), pygame.SRCALPHA)
+    overlay.fill((0, 0, 0, 180))
+    surface.blit(overlay, (0, 0))
+
+    title_font = pygame.font.Font(None, 72)
+    small_font = pygame.font.Font(None, 36)
+    title = title_font.render("Paused", True, (255, 255, 255))
+    resume = small_font.render("Press P / button / pause gesture", True, (200, 200, 200))
+    quit_txt = small_font.render("Press Esc to quit", True, (200, 200, 200))
+
+    center_x = surface.get_width() // 2
+    center_y = surface.get_height() // 2
+    surface.blit(title, (center_x - title.get_width() // 2, center_y - 60))
+    surface.blit(resume, (center_x - resume.get_width() // 2, center_y))
+    surface.blit(quit_txt, (center_x - quit_txt.get_width() // 2, center_y + 40))
+
+
+def get_camera_surface(controller, size=None):
+    """Return a scaled pygame surface of the latest camera frame."""
+    if size is None:
+        size = CAMERA_PREVIEW_SIZE
+    if controller is None:
+        return None
+    frame = controller.get_frame()
+    if frame is None:
+        return None
+    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    frame_rgb = cv2.resize(frame_rgb, size, interpolation=cv2.INTER_AREA)
+    return pygame.image.frombuffer(frame_rgb.tobytes(), size, "RGB")
 
 
 WALL_TILE_SIZE = 8 
@@ -150,6 +256,7 @@ SCALE = 5
 WIDTH = 21
 HEIGHT = 15
 PANEL_WIDTH = 200  # extra UI panel width in pixels
+CAMERA_PREVIEW_SIZE = (160, 120)
 
 # --- Tuning knobs for overall game speed (keep FPS at 60 to preserve real-time timers) ---
 PACMAN_MOVE_DELAY = 12          # frames per tile step (was 6)
@@ -1351,6 +1458,8 @@ detection_ranges = [6, 5, 7, 6]
 level = 1
 pacman, ghosts, maze, fruits = start_new_level(keep_score=0, keep_lives=3)
 gesture_controller = GestureController()
+paused = False
+pause_button_rect = None
 
 running = True
 while running:
@@ -1358,27 +1467,37 @@ while running:
         if event.type == pygame.QUIT:
             running = False
         elif event.type == pygame.KEYDOWN:
-            # Test weakened mode with SPACE key
-            if event.key == pygame.K_SPACE:
+            if event.key == pygame.K_p:
+                paused = not paused
+            elif event.key == pygame.K_ESCAPE and paused:
+                running = False
+            elif event.key == pygame.K_SPACE and not paused:
                 for ghost in ghosts:
                     ghost.make_weakened()
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if pause_button_rect and pause_button_rect.collidepoint(event.pos):
+                paused = not paused
+
+    if gesture_controller.consume_pause_toggle():
+        paused = not paused
 
     pacman.handle_input_event(gesture_controller.direction)
-    pacman.update()
+    if not paused:
+        pacman.update()
     
-    # Fruit collision check: trigger frightened ghosts for ~10 seconds
-    frightened_duration = 10 * 60
-    for fruit in fruits:
-        if fruit.active and pacman.grid_x == fruit.grid_x and pacman.grid_y == fruit.grid_y:
-            fruit.consume()
-            for ghost in ghosts:
-                ghost.make_weakened(frightened_duration)
-    
-    # Update all ghosts
-    for ghost in ghosts:
-        ghost.update(pacman)
+    if not paused:
+        frightened_duration = 10 * 60
+        for fruit in fruits:
+            if fruit.active and pacman.grid_x == fruit.grid_x and pacman.grid_y == fruit.grid_y:
+                fruit.consume()
+                for ghost in ghosts:
+                    ghost.make_weakened(frightened_duration)
+
+        for ghost in ghosts:
+            ghost.update(pacman)
 
     screen.fill((0, 0, 0))
+    camera_surface = get_camera_surface(gesture_controller)
     pellets_remaining = draw_maze(screen, maze, sprites)
     
     # Draw fruits (if active)
@@ -1386,37 +1505,45 @@ while running:
         fruit.draw(screen)
     pacman.draw(screen)
     
-    # Draw all ghosts
     for ghost in ghosts:
         ghost.draw(screen)
 
-    # Collision: if any non-weakened, non-eaten ghost touches Pac-Man, Pac-Man dies
-    pac_dead = False
-    for ghost in ghosts:
-        if ghost.state not in ("weakened", "eaten"):
-            if pacman.grid_x == ghost.grid_x and pacman.grid_y == ghost.grid_y:
-                pac_dead = True
-                break
-    if pac_dead:
-        pacman.lives -= 1
-        if pacman.lives <= 0:
-            show_game_over_screen(screen, pacman.score)
-            # Restart from level 1
-            level = 1
-            pacman, ghosts, maze, fruits = start_new_level(keep_score=0, keep_lives=3)
-        else:
-            # Reset positions and continue
-            pacman.reset_position()
-            reset_ghosts_to_spawn(ghosts)
-    
-    # Draw side UI panel
-    draw_ui_panel(screen, pacman, pellets_remaining, ghosts, fruits, clock)
+    if not paused:
+        pac_dead = False
+        for ghost in ghosts:
+            if ghost.state not in ("weakened", "eaten"):
+                if pacman.grid_x == ghost.grid_x and pacman.grid_y == ghost.grid_y:
+                    pac_dead = True
+                    break
+        if pac_dead:
+            pacman.lives -= 1
+            if pacman.lives <= 0:
+                show_game_over_screen(screen, pacman.score)
+                level = 1
+                pacman, ghosts, maze, fruits = start_new_level(keep_score=0, keep_lives=3)
+            else:
+                pacman.reset_position()
+                reset_ghosts_to_spawn(ghosts)
 
-    # Win check: if all pellets eaten, show win screen and start new level
-    if pellets_remaining == 0:
+    pause_button_rect = draw_ui_panel(
+        screen,
+        pacman,
+        pellets_remaining,
+        ghosts,
+        fruits,
+        clock,
+        paused=paused,
+        camera_surface=camera_surface,
+        gesture_label=gesture_controller.label,
+    )
+
+    if not paused and pellets_remaining == 0:
         show_win_screen(screen, pacman.score, level)
         level += 1
         pacman, ghosts, maze, fruits = start_new_level(keep_score=pacman.score, keep_lives=pacman.lives)
+
+    if paused:
+        draw_pause_overlay(screen)
     
     pygame.display.flip()
     clock.tick(60)

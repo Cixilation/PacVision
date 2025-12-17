@@ -9,7 +9,12 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    precision_recall_fscore_support,
+)
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 
@@ -65,11 +70,23 @@ def train_model(
 
     y_pred = clf.predict(X_test)
     accuracy = accuracy_score(y_test, y_pred)
+    precision_macro, recall_macro, f1_macro, _ = precision_recall_fscore_support(
+        y_test, y_pred, average="macro", zero_division=0
+    )
+    precision_weighted, recall_weighted, f1_weighted, _ = precision_recall_fscore_support(
+        y_test, y_pred, average="weighted", zero_division=0
+    )
     report = classification_report(y_test, y_pred, target_names=encoder.classes_, zero_division=0)
     matrix = confusion_matrix(y_test, y_pred).tolist()
 
     metrics = {
         "accuracy": accuracy,
+        "precision_macro": precision_macro,
+        "recall_macro": recall_macro,
+        "f1_macro": f1_macro,
+        "precision_weighted": precision_weighted,
+        "recall_weighted": recall_weighted,
+        "f1_weighted": f1_weighted,
         "classification_report": report,
         "confusion_matrix": matrix,
         "labels": encoder.classes_.tolist(),
@@ -101,7 +118,7 @@ def parse_args() -> argparse.Namespace:
         "--test-size",
         type=float,
         default=0.2,
-        help="Fraction of samples used for validation (default: 0.2)",
+        help="Fraction of samples used for validation (default: 0.2). Use 0.2 for an 80/20 split.",
     )
     parser.add_argument(
         "--estimators",
@@ -134,6 +151,9 @@ def main() -> None:
     print(f"Saved model to {args.model_out}")
     print(f"Saved metrics to {args.metrics_out}")
     print(f"Validation accuracy: {metrics['accuracy']:.3f}")
+    print(f"Precision (macro/weighted): {metrics['precision_macro']:.3f} / {metrics['precision_weighted']:.3f}")
+    print(f"Recall (macro/weighted):    {metrics['recall_macro']:.3f} / {metrics['recall_weighted']:.3f}")
+    print(f"F1 (macro/weighted):        {metrics['f1_macro']:.3f} / {metrics['f1_weighted']:.3f}")
 
 
 if __name__ == "__main__":
