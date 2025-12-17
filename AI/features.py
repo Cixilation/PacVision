@@ -35,7 +35,7 @@ def _angle_between(a: np.ndarray, b: np.ndarray) -> float:
 
 
 FINGERTIP_IDS = [4, 8, 12, 16, 20]
-FINGER_MCP = [2, 5, 9, 13, 17]  # approximate mcp for thumb,index,middle,ring,pinky
+FINGER_MCP = [2, 5, 9, 13, 17]  
 FINGER_PIP = [3, 6, 10, 14, 18]
 
 
